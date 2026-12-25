@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterable
 import os
 import re
 import time
@@ -63,8 +64,11 @@ from ..utils.yaml import (
     YAML_DEPTH_MAX,
     YAML_EXPANDED_MAX,
     YAML_REAPPLY_SKIP,
+    YAML_SHARED_TEXT_MAX,
+    YAML_TEXT_MAX,
     dropped_template,
     expanded_size,
+    numbers_to_text,
     safe_load as yaml_safe_load,
     template_in_schema,
     template_references,
@@ -714,10 +718,11 @@ class ConfigBase(URLBase):
         for line, entry in enumerate(content, start=1):
             result = valid_line_re.match(entry.strip())
             if not result:
-                # Invalid syntax
+                # Invalid syntax; the line itself is not shown since it may
+                # hold a password
                 ConfigBase.logger.error(
                     "Invalid Apprise TEXT configuration format found "
-                    f"{entry} on line {line}."
+                    f"on line {line}."
                 )
 
                 # Assume this is a file we shouldn't be parsing. It's owner
@@ -846,10 +851,7 @@ class ConfigBase(URLBase):
                 plugin = N_MGR[results["schema"]](**results)
 
                 # Create log entry of loaded URL
-                ConfigBase.logger.debug(
-                    "Loaded URL: %s",
-                    plugin.url(privacy=results["asset"].secure_logging),
-                )
+                ConfigBase._log_loaded_url(plugin, results["asset"])
 
             except Exception as e:
                 # the arguments are invalid or can not be used.
@@ -912,9 +914,13 @@ class ConfigBase(URLBase):
             # repeats a key, matching Apprise's long-standing behavior.
             result = yaml_safe_load(content)
 
+            # Aliases (*name) let a few lines describe a huge, deep or looping
+            # structure; refuse those before anything walks through them
+            measured = expanded_size(result)
+
         except AppriseInvalidData as e:
-            # Merge keys (<<) that loop or copy too much.  The message
-            # already says which, so it is shown as is.
+            # Merge keys (<<) that loop or copy too much, or a number that is
+            # too large.  The message already says which, so it is shown as is.
             ConfigBase.logger.error("%s", e)
             return ([], [])
 
@@ -932,19 +938,24 @@ class ConfigBase(URLBase):
         ) as e:
             # Invalid content
             ConfigBase.logger.error("Invalid Apprise YAML data specified.")
-            ConfigBase.logger.debug(f"YAML Exception:{os.linesep}{e}")
+
+            # The error's own text quotes the configuration, which may hold a
+            # password, so only its type and line are shown
+            mark = getattr(e, "problem_mark", None)
+            ConfigBase.logger.debug(
+                "YAML Exception: %s%s",
+                type(e).__name__,
+                f" on line {mark.line + 1}" if mark else "",
+            )
             return ([], [])
 
-        # Aliases (*name) let a few lines describe a huge, deep or looping
-        # structure; refuse those before anything walks through them
-        measured = expanded_size(result)
         if measured is None:
             ConfigBase.logger.error(
                 "Looping structure found in Apprise YAML configuration."
             )
             return ([], [])
 
-        size, depth = measured
+        size, depth, text = measured
         if size > YAML_EXPANDED_MAX:
             ConfigBase.logger.error(
                 "Apprise YAML configuration expands to more than %d values"
@@ -958,6 +969,16 @@ class ConfigBase(URLBase):
                 "Apprise YAML configuration is nested more than %d levels"
                 " deep once its aliases are followed.",
                 YAML_DEPTH_MAX,
+            )
+            return ([], [])
+
+        # A configuration that is simply long is fine; one that aliases made
+        # long is not
+        if text > max(YAML_TEXT_MAX, len(content)):
+            ConfigBase.logger.error(
+                "Apprise YAML configuration expands to more than %d"
+                " characters once its aliases are followed.",
+                YAML_TEXT_MAX,
             )
             return ([], [])
 
@@ -1098,9 +1119,14 @@ class ConfigBase(URLBase):
                     # These validated settings were already applied above.
                     continue
 
-                if k.startswith("_") or k.endswith("_"):
+                if (
+                    not isinstance(k, str)
+                    or k.startswith("_")
+                    or k.endswith("_")
+                ):
                     # Entries are considered reserved if they start or end
-                    # with an underscore
+                    # with an underscore; a name that is not text (such as a
+                    # number) is never one of ours
                     ConfigBase.logger.warning(f'Ignored asset key "{k}".')
                     continue
 
@@ -1264,6 +1290,19 @@ class ConfigBase(URLBase):
         if not isinstance(urls, (list, tuple)):
             # Not a problem; we simply have no urls
             urls = []
+
+        # Refuse a configuration whose services would copy too much text
+        # before any of those copies are made
+        if (
+            ConfigBase._shared_text(urls, sum(len(tag) for tag in global_tags))
+            > YAML_SHARED_TEXT_MAX
+        ):
+            ConfigBase.logger.error(
+                "Apprise YAML configuration shares too much text between"
+                " its services; more than %d characters in total.",
+                YAML_SHARED_TEXT_MAX,
+            )
+            return ([], [])
 
         # Explaining declaration mistakes requires walking every URL value.
         # Keep that optional work behind DEBUG even though an unused
@@ -1680,9 +1719,9 @@ class ConfigBase(URLBase):
                     if yaml_tags:
                         ConfigBase.logger.warning(
                             (
-                                "URL #{}: {} contains both 'tag' and 'tags' "
-                                "keyword"
-                            ).format(no + 1, url)
+                                "URL #{}: {}:// contains both 'tag' and "
+                                "'tags' keyword"
+                            ).format(no + 1, results_["schema"])
                         )
                         del results_["tags"]
 
@@ -1741,13 +1780,16 @@ class ConfigBase(URLBase):
                         written_tokens_.pop(key, None)
 
                 if ConfigBase.logger.isEnabledFor(logging.TRACE):
+                    # Values may hold passwords and recipients, so only
+                    # their names are shown unless secure logging is off
                     ConfigBase.logger.trace(
-                        "URL #%d: %s unpacked as:%s%s",
+                        "URL #%d, item #%d unpacked as:%s%s",
                         no + 1,
-                        url,
+                        entry,
                         os.linesep,
                         os.linesep.join(
-                            [f'{k}="{a}"' for k, a in results_.items()]
+                            str(k) if asset.secure_logging else f'{k}="{a}"'
+                            for k, a in results_.items()
                         ),
                     )
 
@@ -1844,10 +1886,7 @@ class ConfigBase(URLBase):
                 plugin = N_MGR[results["schema"]](**results)
 
                 # Create log entry of loaded URL
-                ConfigBase.logger.debug(
-                    "Loaded URL: %s",
-                    plugin.url(privacy=results["asset"].secure_logging),
-                )
+                ConfigBase._log_loaded_url(plugin, results["asset"])
 
             except Exception as e:
                 # the arguments are invalid or can not be used.
@@ -1882,6 +1921,58 @@ class ConfigBase(URLBase):
         """Cleans cache"""
         self._cached_services = None
         self._cached_time = None
+
+    @staticmethod
+    def _shared_text(urls: Iterable[object], global_text: int) -> int:
+        """Return about how many characters services copy from each other.
+
+        - ``urls`` is what was read from the ``urls:`` section.
+        - Every service copies the global tags; ``global_text`` is how many
+          characters those hold.
+        - Several entries below one URL each copy that URL and the settings
+          beside it too. Each setting counts as one more character, since
+          its name may not be text.
+        """
+        total = 0
+        for url in urls:
+            # A plain URL, or one with a single set of settings
+            services, text = 1, global_text
+
+            if isinstance(url, dict):
+                # The first name that looks like a URL is the one used
+                url_ = next(
+                    (
+                        key
+                        for key in url
+                        if isinstance(key, str) and GET_SCHEMA_RE.match(key)
+                    ),
+                    None,
+                )
+                tokens = url.get(url_)
+                if isinstance(tokens, (list, tuple, set)):
+                    services = sum(isinstance(e, dict) for e in tokens)
+
+                if services > 1:
+                    siblings = {k: v for k, v in url.items() if k != url_}
+                    text += (
+                        len(url_) + len(siblings) + expanded_size(siblings)[2]
+                    )
+
+            total += services * text
+
+        return total
+
+    @staticmethod
+    def _log_loaded_url(plugin: object, asset: AppriseAsset) -> None:
+        """Show the URL of a loaded service when debugging.
+
+        Building the URL takes a while when there are many recipients, so it
+        is skipped when it would not be shown.
+        """
+        if ConfigBase.logger.isEnabledFor(logging.DEBUG):
+            ConfigBase.logger.debug(
+                "Loaded URL: %s", plugin.url(privacy=asset.secure_logging)
+            )
 
     @staticmethod
     def _special_token_handler(
@@ -1935,8 +2026,9 @@ class ConfigBase(URLBase):
                 if not isinstance(k, str) or not k.startswith(prefix)
             }
 
-            # Update our entries
-            tokens[kw].update(matches)
+            # Update a copy of our entries; an alias may share the original
+            # with another service
+            tokens[kw] = {**tokens[kw], **matches}
 
         # Map YAML keys through the templates defined by each service. For
         # example, an email recipient can be supplied as a YAML sub-key:
@@ -1966,6 +2058,10 @@ class ConfigBase(URLBase):
             map_to = entry.get("alias_of", entry.get("map_to", ""))
 
             if map_to == key:
+                if entry.get("type") == "list:string":
+                    # Recipients are text, even one YAML read as a number
+                    tokens[key] = numbers_to_text(tokens[key])
+
                 # We're already good as we are now
                 continue
 
@@ -2012,9 +2108,15 @@ class ConfigBase(URLBase):
             ) and not isinstance(value, str):
                 value = str(value)
 
+            elif arg_type == "list:string":
+                # Recipients are text, even one YAML read as a number
+                value = numbers_to_text(value)
+
             # Store the value under its constructor argument name.
             if isinstance(tokens.get(abs_map), list):
-                tokens[abs_map].append(value)
+                # Add to a copy; an alias may share the original list with
+                # another service
+                tokens[abs_map] = [*tokens[abs_map], value]
 
             else:
                 tokens[abs_map] = value
